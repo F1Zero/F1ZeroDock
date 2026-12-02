@@ -1,5 +1,5 @@
 // =====================================================================
-//  F1Zero Dock 1.0.2 — barra/dock ligera para Windows 11
+//  F1Zero Dock 1.0.3 — barra/dock ligera para Windows 11
 //  Win32 + Direct2D + DirectWrite. Sin .NET, sin WebView, sin PowerToys.
 //  Accesos rapidos, monitor CPU/RAM/GPU/Disco/Red, reloj + calendario,
 //  paleta de comandos (Win+Alt+Espacio), AppBar arriba/abajo/izq/der,
@@ -32,6 +32,9 @@
 #include <pdhmsg.h>
 #include <powrprof.h>
 #include <psapi.h>
+#include <appmodel.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.ApplicationModel.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -61,10 +64,11 @@
 #pragma comment(lib, "powrprof.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "normaliz.lib")
+#pragma comment(lib, "windowsapp.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 #define APP_NAME L"F1Zero Dock"
-#define APP_VER  L"1.0.2"
+#define APP_VER  L"1.0.3"
 #define APP_AUTHOR L"Fernando Eduardo Balmes Moguel"
 #define APP_EMAIL  L"fbdxaudio@gmail.com"
 #define APP_REPO   L"https://github.com/F1Zero/F1ZeroDock"
@@ -746,12 +750,69 @@ static void OpenLocation(const std::wstring& path) {
         CoTaskMemFree(pidl);
     }
 }
-static bool StartupEnabled() {
+// Instalacion para todo el equipo: el inicio va en HKLM\...\Run y cada usuario lo activa o
+// desactiva con StartupApproved (igual que el Administrador de tareas).
+static const wchar_t* kApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+static bool MachineRun() {
     wchar_t b[2048]; DWORD sz = sizeof(b);
-    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"F1ZeroDock", RRF_RT_REG_SZ, nullptr, b, &sz) == ERROR_SUCCESS;
+    return RegGetValueW(HKEY_LOCAL_MACHINE, kRunKey, L"F1ZeroDock", RRF_RT_REG_SZ, nullptr, b, &sz) == ERROR_SUCCESS;
+}
+// --- Version de la Microsoft Store (paquete MSIX): el inicio con Windows es una StartupTask
+static bool gPackaged = false;
+static std::wstring gPkgFamily;
+static void DetectPackage() {
+    UINT32 n = 0;
+    if (GetCurrentPackageFamilyName(&n, nullptr) != ERROR_INSUFFICIENT_BUFFER || !n) return;
+    std::wstring s(n, L'\0');
+    if (GetCurrentPackageFamilyName(&n, &s[0]) != ERROR_SUCCESS) return;
+    s.resize(wcslen(s.c_str()));
+    gPkgFamily = s; gPackaged = true;
+}
+// set: -1 consultar, 0 desactivar, 1 activar. Devuelve 1 activado, 0 desactivado,
+// 2 desactivado por el usuario en Configuracion (no se puede activar desde la app), -1 error.
+static int PkgStartup(int set) {
+    int r = -1;
+    std::thread([&] {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            using namespace winrt::Windows::ApplicationModel;
+            StartupTask t = StartupTask::GetAsync(L"F1ZeroDockStartup").get();
+            if (set == 1) t.RequestEnableAsync().get();
+            else if (set == 0) t.Disable();
+            StartupTaskState s = t.State();
+            r = (s == StartupTaskState::Enabled || s == StartupTaskState::EnabledByPolicy) ? 1
+              : (s == StartupTaskState::DisabledByUser || s == StartupTaskState::DisabledByPolicy) ? 2 : 0;
+        } catch (...) {}
+        winrt::uninit_apartment();
+    }).join();
+    return r;
+}
+static bool StartupEnabled() {
+    if (gPackaged) return PkgStartup(-1) == 1;
+    wchar_t b[2048]; DWORD sz = sizeof(b);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"F1ZeroDock", RRF_RT_REG_SZ, nullptr, b, &sz) == ERROR_SUCCESS) return true;
+    if (!MachineRun()) return false;
+    BYTE a[12] = {}; DWORD n = sizeof(a);
+    if (RegGetValueW(HKEY_CURRENT_USER, kApprovedKey, L"F1ZeroDock", RRF_RT_REG_BINARY, nullptr, a, &n) != ERROR_SUCCESS) return true;
+    return (a[0] & 1) == 0;   // 02 = activado, 03 = desactivado
 }
 static void SetStartup(bool on) {
+    if (gPackaged) {
+        if (PkgStartup(on ? 1 : 0) == 2 && on)
+            MessageBoxW(nullptr, TR(L"Windows tiene desactivado el inicio de F1Zero Dock.\n\nActívalo en Configuración → Aplicaciones → Inicio.",
+                                    L"Windows has F1Zero Dock's startup turned off.\n\nTurn it on in Settings → Apps → Startup."), APP_NAME, MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+        return;
+    }
     HKEY k;
+    if (MachineRun()) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, L"F1ZeroDock");
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kApprovedKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+        BYTE a[12] = { (BYTE)(on ? 2 : 3) };
+        if (!on) { FILETIME ft; GetSystemTimeAsFileTime(&ft); memcpy(a + 4, &ft, sizeof(ft)); }
+        RegSetValueExW(k, L"F1ZeroDock", 0, REG_BINARY, a, sizeof(a));
+        RegCloseKey(k);
+        return;
+    }
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
     if (on) { std::wstring v = L"\"" + gExePath + L"\""; RegSetValueExW(k, L"F1ZeroDock", 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * 2)); }
     else RegDeleteValueW(k, L"F1ZeroDock");
@@ -2357,9 +2418,34 @@ static LRESULT CALLBACK DockProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 // ====================================================================== DESINSTALAR
 static const wchar_t* kUninstKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\F1ZeroDock";
+static bool IsElevated() {
+    bool r = false; HANDLE t = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) {
+        TOKEN_ELEVATION e{}; DWORD n = 0;
+        if (GetTokenInformation(t, TokenElevation, &e, sizeof(e), &n)) r = e.TokenIsElevated != 0;
+        CloseHandle(t);
+    }
+    return r;
+}
 static void DoUninstall(bool quiet) {
+    wchar_t exe[MAX_PATH * 2]; GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+    std::wstring dir = exe; dir = dir.substr(0, dir.find_last_of(L'\\'));
+    std::wstring userDir = KnownFolder(FOLDERID_LocalAppData) + L"\\Programs\\F1ZeroDock";
+    std::wstring machineDir = KnownFolder(FOLDERID_ProgramFiles) + L"\\F1ZeroDock";
+    bool machine = _wcsicmp(dir.c_str(), machineDir.c_str()) == 0;
+    if (machine && !IsElevated()) {   // instalado para todo el equipo: pedir permiso (UAC) y repetir
+        SHELLEXECUTEINFOW se{ sizeof(se) };
+        se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe;
+        se.lpParameters = quiet ? L"--uninstall --quiet" : L"--uninstall"; se.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&se) && se.hProcess) { WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess); }
+        return;
+    }
     if (!quiet && MessageBoxW(nullptr, TR(L"\u00bfDesinstalar F1Zero Dock de este equipo?", L"Uninstall F1Zero Dock from this PC?"), APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) != IDYES) return;
+#ifdef F1Z_TEST
+    if (HWND w = nullptr) {   // compilacion de prueba: no cierra la barra que ya este abierta
+#else
     if (HWND w = FindWindowW(kDockClass, nullptr)) {
+#endif
         DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
         PostMessageW(w, WM_APPCMD, CMD_EXIT, 0);
         if (HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid)) {
@@ -2368,17 +2454,21 @@ static void DoUninstall(bool quiet) {
         }
     }
     RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, L"F1ZeroDock");
-    RegDeleteTreeW(HKEY_CURRENT_USER, kUninstKey);
-    DeleteFileW((KnownFolder(FOLDERID_Programs) + L"\\F1Zero Dock.lnk").c_str());
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kApprovedKey, L"F1ZeroDock");
+    if (machine) {
+        RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, kRunKey, L"F1ZeroDock");
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, kUninstKey);
+        DeleteFileW((KnownFolder(FOLDERID_CommonPrograms) + L"\\F1Zero Dock.lnk").c_str());
+    } else {
+        RegDeleteTreeW(HKEY_CURRENT_USER, kUninstKey);
+        DeleteFileW((KnownFolder(FOLDERID_Programs) + L"\\F1Zero Dock.lnk").c_str());
+    }
     std::wstring cfgDir = KnownFolder(FOLDERID_RoamingAppData) + L"\\F1ZeroDock";
     bool delCfg = quiet ? false : MessageBoxW(nullptr, TR(L"\u00bfBorrar tambi\u00e9n tu configuraci\u00f3n (accesos anclados y logo)?\n\nElige \u201cNo\u201d si piensas volver a instalarlo.", L"Also delete your settings (pinned items and logo)?\n\nChoose \u201cNo\u201d if you plan to reinstall it."),
                                                APP_NAME, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES;
-    wchar_t exe[MAX_PATH * 2]; GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
-    std::wstring dir = exe; dir = dir.substr(0, dir.find_last_of(L'\\'));
-    std::wstring expected = KnownFolder(FOLDERID_LocalAppData) + L"\\Programs\\F1ZeroDock";
     if (!quiet) MessageBoxW(nullptr, TR(L"F1Zero Dock se desinstal\u00f3. \u00a1Gracias por probarlo!", L"F1Zero Dock was uninstalled. Thanks for trying it!"), APP_NAME, MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
     std::wstring cmd = L"/c ping -n 3 127.0.0.1 >nul";
-    if (_wcsicmp(dir.c_str(), expected.c_str()) == 0) cmd += L" & rmdir /s /q \"" + dir + L"\"";   // solo borra la carpeta de instalacion
+    if (machine || _wcsicmp(dir.c_str(), userDir.c_str()) == 0) cmd += L" & rmdir /s /q \"" + dir + L"\"";   // solo borra la carpeta de instalacion
     if (delCfg) cmd += L" & rmdir /s /q \"" + cfgDir + L"\"";
     ShellExecuteW(nullptr, L"open", L"cmd.exe", cmd.c_str(), nullptr, SW_HIDE);
 }
@@ -2396,7 +2486,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
     else if (args.find(L"--about") != std::wstring::npos) cmd = CMD_ABOUT;
 
     DetectSystemLang(); gEn = !gSysEs;
-    if (args.find(L"--uninstall") != std::wstring::npos) { DoUninstall(args.find(L"--quiet") != std::wstring::npos); return 0; }
+    DetectPackage();
+    if (args.find(L"--uninstall") != std::wstring::npos) { if (!gPackaged) DoUninstall(args.find(L"--quiet") != std::wstring::npos); return 0; }
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\F1ZeroDock.Instance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND w = FindWindowW(kDockClass, nullptr)) {
@@ -2421,7 +2512,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
     if (!FontExists(gIconFont.c_str())) gIconFont = L"Segoe MDL2 Assets";
 
     wchar_t exe[MAX_PATH * 2]; GetModuleFileNameW(nullptr, exe, MAX_PATH * 2); gExePath = exe;
-    gCfgDir = KnownFolder(FOLDERID_RoamingAppData) + L"\\F1ZeroDock";
+    // En el paquete MSIX las escrituras en AppData se redirigen; se usa la carpeta real del paquete
+    // (LocalState) para que "Editar configuracion" abra el archivo correcto.
+    gCfgDir = gPackaged ? KnownFolder(FOLDERID_LocalAppData) + L"\\Packages\\" + gPkgFamily + L"\\LocalState"
+                        : KnownFolder(FOLDERID_RoamingAppData) + L"\\F1ZeroDock";
     CreateDirectoryW(gCfgDir.c_str(), nullptr);
     gCfgPath = gCfgDir + L"\\config.ini";
     DetectSystemLang();

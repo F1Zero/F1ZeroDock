@@ -76,6 +76,9 @@ build.bat
 ```
 Genera `build\F1ZeroDock.exe` (el dock) y `build\F1ZeroDock-Setup.exe` (instalador con el dock incrustado).
 
+**Paquete para la Microsoft Store (MSIX):** después de `build.bat`, ejecuta
+`powershell -ExecutionPolicy Bypass -File msix\empaquetar.ps1` → `build\F1ZeroDock-<versión>.msix` (la Store lo firma). Con `-Prueba` lo firma con un certificado de prueba para instalarlo localmente. La identidad del paquete está en `msix\identidad.ini`.
+
 ## 💬 Contacto
 ¿Dudas, ideas o encontraste un error? Escríbeme a **[fbdxaudio@gmail.com](mailto:fbdxaudio@gmail.com)** o abre un [issue](https://github.com/F1Zero/F1ZeroDock/issues).
 

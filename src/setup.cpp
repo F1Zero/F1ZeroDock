@@ -4,7 +4,8 @@
 //  (sin administrador) en %LOCALAPPDATA%\Programs\F1ZeroDock.
 //  Uso: F1ZeroDock-Setup.exe [/silent | /S | /quiet | /verysilent] [/nostartup] [/launch]
 //    Modo silencioso: sin ventanas; no abre la barra (salvo que ya estuviera
-//    abierta o se pase /launch). Desinstalar en silencio:
+//    abierta o se pase /launch). Elevado (admin/SYSTEM) instala para todo el
+//    equipo en Program Files + HKLM; sin elevar, por usuario. Desinstalar en silencio:
 //    "%LOCALAPPDATA%\Programs\F1ZeroDock\F1ZeroDock.exe" --uninstall --quiet
 //  Codigos de salida: 0 = correcto, 1602 = cancelado, 1618 = otra instalacion
 //    en curso, 112 = disco lleno, otro = código de error de Windows.
@@ -28,7 +29,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
-static const wchar_t* kVer = L"1.0.2";
+static const wchar_t* kVer = L"1.0.3";
 static const wchar_t* kAuthor = L"Fernando Eduardo Balmes Moguel";
 static const wchar_t* kEmail = L"fbdxaudio@gmail.com";
 static const wchar_t* kRepo = L"https://github.com/F1Zero/F1ZeroDock";
@@ -44,6 +45,9 @@ static std::wstring KF(REFKNOWNFOLDERID id) {
     CoTaskMemFree(p); return r;
 }
 static bool StopDock() {
+#ifdef F1Z_TEST
+    return false;   // compilacion de prueba: no toca la barra que ya este abierta
+#endif
     HWND w = FindWindowW(L"F1ZeroDockWnd", nullptr);
     if (!w) return false;
     DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
@@ -87,8 +91,25 @@ static void Shortcut(const std::wstring& target, const std::wstring& lnk) {
 static void SetStr(HKEY k, const wchar_t* n, const std::wstring& v) { RegSetValueExW(k, n, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * 2)); }
 static void SetDw(HKEY k, const wchar_t* n, DWORD v) { RegSetValueExW(k, n, 0, REG_DWORD, (const BYTE*)&v, sizeof(v)); }
 
+// Si el instalador corre elevado (administrador, SYSTEM, despliegues de empresa o pruebas de la
+// Microsoft Store) se instala para todo el equipo: Program Files + HKLM + menu Inicio comun.
+// Si no, por usuario (sin administrador): %LOCALAPPDATA%\Programs + HKCU.
+static bool IsElevated() {
+    bool r = false; HANDLE t = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) {
+        TOKEN_ELEVATION e{}; DWORD n = 0;
+        if (GetTokenInformation(t, TokenElevation, &e, sizeof(e), &n)) r = e.TokenIsElevated != 0;
+        CloseHandle(t);
+    }
+    return r;
+}
+static bool gMachine = false;
+static std::wstring InstallDir() {
+    return gMachine ? KF(FOLDERID_ProgramFiles) + L"\\F1ZeroDock" : KF(FOLDERID_LocalAppData) + L"\\Programs\\F1ZeroDock";
+}
 static DWORD Install(bool startup, bool launch) {
-    std::wstring dir = KF(FOLDERID_LocalAppData) + L"\\Programs\\F1ZeroDock";
+    HKEY root = gMachine ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    std::wstring dir = InstallDir();
     std::wstring exe = dir + L"\\F1ZeroDock.exe";
     int dr = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     if (dr != ERROR_SUCCESS && dr != ERROR_ALREADY_EXISTS && dr != ERROR_FILE_EXISTS) return (DWORD)dr;
@@ -97,17 +118,27 @@ static DWORD Install(bool startup, bool launch) {
         if (wasRunning) ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
         return e;
     }
-    Shortcut(exe, KF(FOLDERID_Programs) + L"\\F1Zero Dock.lnk");
+    Shortcut(exe, KF(gMachine ? FOLDERID_CommonPrograms : FOLDERID_Programs) + L"\\F1Zero Dock.lnk");
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+    if (RegCreateKeyExW(root, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
         if (startup) SetStr(k, L"F1ZeroDock", L"\"" + exe + L"\"");
         else RegDeleteValueW(k, L"F1ZeroDock");
         RegCloseKey(k);
     }
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kUninstKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+    DWORD rr = RegCreateKeyExW(root, kUninstKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr);
+    if (rr != ERROR_SUCCESS) return rr;
+    {
+        SYSTEMTIME st; GetLocalTime(&st);
+        wchar_t date[16]; swprintf_s(date, L"%04u%02u%02u", st.wYear, st.wMonth, st.wDay);
         SetStr(k, L"DisplayName", L"F1Zero Dock");
         SetStr(k, L"DisplayVersion", kVer);
         SetStr(k, L"Publisher", kAuthor);
+        SetStr(k, L"Comments", TR(L"Barra ligera para Windows 11", L"Lightweight bar for Windows 11"));
+        SetStr(k, L"Contact", kEmail);
+        SetStr(k, L"InstallDate", date);
+        SetStr(k, L"URLUpdateInfo", std::wstring(kRepo) + L"/releases");
+        SetDw(k, L"Language", GetUserDefaultUILanguage());
+        SetDw(k, L"VersionMajor", 1); SetDw(k, L"VersionMinor", 0);
         SetStr(k, L"DisplayIcon", exe);
         SetStr(k, L"InstallLocation", dir);
         SetStr(k, L"UninstallString", L"\"" + exe + L"\" --uninstall");
@@ -143,19 +174,20 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     // Una sola instalacion a la vez (codigo estandar 1618 = ERROR_INSTALL_ALREADY_RUNNING).
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\F1ZeroDock.Setup");
     if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_INSTALL_ALREADY_RUNNING;
+    gMachine = IsElevated();
     if (silent) return (int)Install(startup, launch);
 
     HICON ico = nullptr;
     LoadIconWithScaleDown(hi, MAKEINTRESOURCEW(1), 64, 64, &ico);
-    std::wstring dir = KF(FOLDERID_LocalAppData) + L"\\Programs\\F1ZeroDock";
+    std::wstring dir = InstallDir();
     bool upgrade = GetFileAttributesW((dir + L"\\F1ZeroDock.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
     std::wstring content = gEn ?
         L"A lightweight bar for Windows 11: animated logo, quick shortcuts, CPU/RAM/GPU/disk/network monitor, "
-        L"clock with calendar and a command palette. No PowerToys, no .NET, under 1 MB.\n\n"
-        L"It installs just for your user (no administrator permission needed) in:\n" + dir :
+        L"clock with calendar and a command palette. No PowerToys, no .NET, under 1 MB.\n\n" +
+        std::wstring(gMachine ? L"It installs for all users of this PC in:\n" : L"It installs just for your user (no administrator permission needed) in:\n") + dir :
         L"Barra ligera para Windows 11: logo animado, accesos r\u00e1pidos, monitor de CPU/RAM/GPU/disco/red, "
-        L"reloj con calendario y paleta de comandos. Sin PowerToys, sin .NET, menos de 1 MB.\n\n"
-        L"Se instala solo para tu usuario (no pide permisos de administrador) en:\n" + dir;
+        L"reloj con calendario y paleta de comandos. Sin PowerToys, sin .NET, menos de 1 MB.\n\n" +
+        std::wstring(gMachine ? L"Se instala para todos los usuarios de este equipo en:\n" : L"Se instala solo para tu usuario (no pide permisos de administrador) en:\n") + dir;
     if (upgrade) content += TR(L"\n\nYa hay una versi\u00f3n instalada: se actualizar\u00e1 y tu configuraci\u00f3n se conserva.",
                                L"\n\nA version is already installed: it will be updated and your settings are kept.");
     std::wstring footer = std::wstring(TR(L"Hecho por ", L"Made by ")) + kAuthor + L" \u00b7 <a href=\"mailto:" + kEmail + L"\">" + kEmail + L"</a>";
@@ -166,7 +198,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     tc.dwCommonButtons = TDCBF_CANCEL_BUTTON;
     tc.pszWindowTitle = kTitle;
     tc.hMainIcon = ico;
-    tc.pszMainInstruction = upgrade ? TR(L"Actualizar F1Zero Dock 1.0.2", L"Update F1Zero Dock 1.0.2") : L"F1Zero Dock 1.0.2";
+    tc.pszMainInstruction = upgrade ? TR(L"Actualizar F1Zero Dock 1.0.3", L"Update F1Zero Dock 1.0.3") : L"F1Zero Dock 1.0.3";
     tc.pszContent = content.c_str();
     tc.cButtons = 1; tc.pButtons = btns; tc.nDefaultButton = 1001;
     tc.pszVerificationText = TR(L"Iniciar con Windows", L"Start with Windows");
