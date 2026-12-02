@@ -1,5 +1,5 @@
 // =====================================================================
-//  F1Zero Dock 1.0 — barra/dock ligera para Windows 11
+//  F1Zero Dock 1.0.1 — barra/dock ligera para Windows 11
 //  Win32 + Direct2D + DirectWrite. Sin .NET, sin WebView, sin PowerToys.
 //  Accesos rapidos, monitor CPU/RAM/GPU/Disco/Red, reloj + calendario,
 //  paleta de comandos (Win+Alt+Espacio), AppBar arriba/abajo/izq/der,
@@ -64,7 +64,7 @@
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 #define APP_NAME L"F1Zero Dock"
-#define APP_VER  L"1.0"
+#define APP_VER  L"1.0.1"
 #define APP_AUTHOR L"Fernando Eduardo Balmes Moguel"
 #define APP_EMAIL  L"fbdxaudio@gmail.com"
 #define APP_REPO   L"https://github.com/F1Zero/F1ZeroDock"
@@ -767,8 +767,8 @@ struct DockState {
     std::vector<Seg> segs;
     int hot = -1, pressed = -1, tipCount = 0;
     bool tracking = false, appbar = false, inPlace = false;
-    bool autoHidden = false, fullHidden = false, menuOpen = false;
-    int leaveTicks = 0;
+    bool autoHidden = false, fullHidden = false, menuOpen = false, shellFull = false;
+    int leaveTicks = 0, fullTicks = 0;
     RECT rc{}, mon{}, work{};
     int abEdge = -1; std::wstring abMon;
     bool vert = false;
@@ -1161,18 +1161,54 @@ static void DockPlace() {
     InvalidateRect(D.hwnd, nullptr, FALSE);
     D.inPlace = false;
 }
+// Windows shell surfaces (Start/Search in ShellHost, Widgets, Alt+Tab, touch keyboard, snipping...)
+// are borderless windows the size of the whole monitor; they must never count as "fullscreen".
+static bool IsShellProcess(HWND h) {
+    DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return true;
+    bool shell = false;
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t path[MAX_PATH]; DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(p, 0, path, &n)) {
+            const wchar_t* b = wcsrchr(path, L'\\'); b = b ? b + 1 : path;
+            static const wchar_t* k[] = { L"explorer.exe", L"ShellHost.exe", L"StartMenuExperienceHost.exe", L"SearchHost.exe",
+                L"SearchApp.exe", L"ShellExperienceHost.exe", L"TextInputHost.exe", L"Widgets.exe", L"WidgetBoard.exe",
+                L"MicrosoftStartFeedProvider.exe", L"LockApp.exe", L"ScreenClippingHost.exe", L"SnippingTool.exe",
+                L"LogonUI.exe", L"PeopleExperienceHost.exe", L"CrossDeviceResume.exe" };
+            for (auto s : k) if (!_wcsicmp(b, s)) { shell = true; break; }
+        }
+        CloseHandle(p);
+    }
+    return shell;
+}
 static bool FullscreenOnDockMonitor() {
     HWND fg = GetForegroundWindow();
-    if (!fg || fg == D.hwnd) return false;
-    wchar_t cls[64] = {}; GetClassNameW(fg, cls, 64);
-    if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, kPalClass) || !wcscmp(cls, kCalClass)) return false;
-    LONG st = GetWindowLongW(fg, GWL_STYLE);
+    if (!fg || fg == D.hwnd || !IsWindowVisible(fg)) return false;
+    wchar_t cls[96] = {}; GetClassNameW(fg, cls, 96);
+    static const wchar_t* skip[] = { L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"Windows.UI.Core.CoreWindow",
+        L"XamlExplorerHostIslandWindow", L"MultitaskingViewFrame", L"ForegroundStaging", L"ShellUXFrameWindowClass", L"Wnd_StartFeed",
+        L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow", L"Xaml_WindowedPopupClass", L"#32768", kPalClass, kCalClass, kAboutClass };
+    for (auto s : skip) if (!wcscmp(cls, s)) return false;
+    LONG st = GetWindowLongW(fg, GWL_STYLE), ex = GetWindowLongW(fg, GWL_EXSTYLE);
+    if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) return false;
     if (IsZoomed(fg) && (st & WS_CAPTION) == WS_CAPTION) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
     RECT r; if (!GetWindowRect(fg, &r)) return false;
-    return r.left <= D.mon.left && r.top <= D.mon.top && r.right >= D.mon.right && r.bottom >= D.mon.bottom;
+    if (!(r.left <= D.mon.left && r.top <= D.mon.top && r.right >= D.mon.right && r.bottom >= D.mon.bottom)) return false;
+    if (IsShellProcess(fg)) return false;
+    // Ask the shell too: it tells appbars (ABN_FULLSCREENAPP) and reports busy/D3D/presentation states.
+    if (D.shellFull) return true;
+    QUERY_USER_NOTIFICATION_STATE q;
+    if (SUCCEEDED(SHQueryUserNotificationState(&q)) &&
+        (q == QUNS_BUSY || q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE)) return true;
+    return false;
 }
-static void CheckFullscreen() {
+static void CheckFullscreen(bool now = false) {
     bool fs = FullscreenOnDockMonitor();
+    // Hide only after it holds for 2 checks (or the shell just told us); show again right away.
+    if (fs && !D.fullHidden) { if (!now && ++D.fullTicks < 2) return; }
+    D.fullTicks = 0;
     if (fs != D.fullHidden) { D.fullHidden = fs; DockUpdateVisibility(); }
 }
 static void AutoHideTick() {
@@ -2227,7 +2263,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_WINDOWPOSCHANGED: if (D.appbar) { APPBARDATA a{ sizeof(a) }; a.hWnd = h; SHAppBarMessage(ABM_WINDOWPOSCHANGED, &a); } break;
     case WM_APPBAR:
         if (wp == ABN_POSCHANGED) DockPlace();
-        else if (wp == ABN_FULLSCREENAPP) CheckFullscreen();
+        else if (wp == ABN_FULLSCREENAPP) { D.shellFull = lp != 0; CheckFullscreen(D.shellFull); }
         return 0;
     case WM_TIMER:
         if (wp == T_TICK) {

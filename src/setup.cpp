@@ -23,7 +23,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
-static const wchar_t* kVer = L"1.0";
+static const wchar_t* kVer = L"1.0.1";
 static const wchar_t* kAuthor = L"Fernando Eduardo Balmes Moguel";
 static const wchar_t* kEmail = L"fbdxaudio@gmail.com";
 static const wchar_t* kRepo = L"https://github.com/F1Zero/F1ZeroDock";
@@ -144,7 +144,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     tc.dwCommonButtons = TDCBF_CANCEL_BUTTON;
     tc.pszWindowTitle = kTitle;
     tc.hMainIcon = ico;
-    tc.pszMainInstruction = upgrade ? TR(L"Actualizar F1Zero Dock 1.0", L"Update F1Zero Dock 1.0") : L"F1Zero Dock 1.0";
+    tc.pszMainInstruction = upgrade ? TR(L"Actualizar F1Zero Dock 1.0.1", L"Update F1Zero Dock 1.0.1") : L"F1Zero Dock 1.0.1";
     tc.pszContent = content.c_str();
     tc.cButtons = 1; tc.pButtons = btns; tc.nDefaultButton = 1001;
     tc.pszVerificationText = TR(L"Iniciar con Windows", L"Start with Windows");
