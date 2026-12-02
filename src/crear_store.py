@@ -41,7 +41,7 @@ fTitle = ImageFont.truetype(os.path.join(F, "seguisb.ttf"), 64)
 fSub = ImageFont.truetype(os.path.join(F, "segoeui.ttf"), 32)
 
 
-def fondo():
+def fondo(W=W, H=H):
     im = Image.new("RGB", (W, H))
     d = ImageDraw.Draw(im)
     for y in range(H):
@@ -125,4 +125,26 @@ x0 = (W - (cw + gap + aw)) // 2
 pegar(im, cal, x0, 330, s3)
 pegar(im, acd.crop((0, 0, acd.width, 640)), x0 + cw + gap, 330, s3)
 im.convert("RGB").save("store/captura-3.png")
+
+# 4: póster 2:3 (1440x2160 y 720x1080)
+PW, PH = 1440, 2160
+im = fondo(PW, PH)
+lg = logo(2048).resize((620, 620), Image.LANCZOS)
+sh = Image.new("L", (PW, PH), 0)
+ImageDraw.Draw(sh).rounded_rectangle([(PW - 600) // 2, 360, (PW + 600) // 2, 980], radius=140, fill=170)
+im.paste((0, 0, 0), (0, 0), sh.filter(ImageFilter.GaussianBlur(50)))
+im.paste(lg, ((PW - 620) // 2, 330), lg)
+d = ImageDraw.Draw(im)
+d.text((PW // 2, 1150), "F1Zero Dock", font=ImageFont.truetype(os.path.join(F, "seguisb.ttf"), 150), fill=(255, 255, 255), anchor="mm")
+fT = ImageFont.truetype(os.path.join(F, "segoeui.ttf"), 56)
+d.text((PW // 2, 1290), "Tus apps, el estado del equipo", font=fT, fill=(210, 214, 235), anchor="mm")
+d.text((PW // 2, 1365), "y el reloj en una barra ligera", font=fT, fill=(210, 214, 235), anchor="mm")
+sp = (PW - 80) / dock.width
+pegar(im, dock, 40, 1560, sp, radius=12)
+fP = ImageFont.truetype(os.path.join(F, "segoeui.ttf"), 44)
+d = ImageDraw.Draw(im)
+d.text((PW // 2, 1900), "Gratis  ·  Sin PowerToys  ·  Menos de 1 MB", font=fP, fill=(235, 236, 248), anchor="mm")
+im = im.convert("RGB")
+im.save("store/poster-1440x2160.png")
+im.resize((720, 1080), Image.LANCZOS).save("store/poster-720x1080.png")
 print("ok")
