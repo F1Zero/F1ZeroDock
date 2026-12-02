@@ -1,0 +1,26 @@
+#include <winver.h>
+1 ICON "app.ico"
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080a04b0"
+    BEGIN
+      VALUE "CompanyName", "Fernando Eduardo Balmes Moguel"
+      VALUE "FileDescription", "F1Zero Dock"
+      VALUE "LegalCopyright", "(c) 2026 Fernando Eduardo Balmes Moguel - MIT"
+      VALUE "ProductName", "F1Zero Dock"
+      VALUE "FileVersion", "1.0"
+      VALUE "ProductVersion", "1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x080a, 1200
+  END
+END
+2 RCDATA "logo_default.gif"

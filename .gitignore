@@ -1,0 +1,13 @@
+# compilados
+build/
+*.obj
+*.res
+*.exe
+*.zip
+# logo personal (no se publica; el dock trae su logo propio)
+logo.gif
+# scripts locales de instalacion (el Setup.exe los reemplaza)
+INSTALAR.cmd
+DESINSTALAR.cmd
+# vistas previas generadas
+src/*_preview.png
