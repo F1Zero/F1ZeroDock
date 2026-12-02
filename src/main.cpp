@@ -1,5 +1,5 @@
 // =====================================================================
-//  F1Zero Dock 1.0.1 — barra/dock ligera para Windows 11
+//  F1Zero Dock 1.0.2 — barra/dock ligera para Windows 11
 //  Win32 + Direct2D + DirectWrite. Sin .NET, sin WebView, sin PowerToys.
 //  Accesos rapidos, monitor CPU/RAM/GPU/Disco/Red, reloj + calendario,
 //  paleta de comandos (Win+Alt+Espacio), AppBar arriba/abajo/izq/der,
@@ -64,7 +64,7 @@
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 #define APP_NAME L"F1Zero Dock"
-#define APP_VER  L"1.0.1"
+#define APP_VER  L"1.0.2"
 #define APP_AUTHOR L"Fernando Eduardo Balmes Moguel"
 #define APP_EMAIL  L"fbdxaudio@gmail.com"
 #define APP_REPO   L"https://github.com/F1Zero/F1ZeroDock"

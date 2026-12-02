@@ -2,7 +2,12 @@
 //  Instalador de F1Zero Dock (F1ZeroDock-Setup.exe)
 //  Lleva el programa incrustado; instala solo para el usuario actual
 //  (sin administrador) en %LOCALAPPDATA%\Programs\F1ZeroDock.
-//  Uso: F1ZeroDock-Setup.exe [/silent] [/nostartup]
+//  Uso: F1ZeroDock-Setup.exe [/silent | /S | /quiet | /verysilent] [/nostartup] [/launch]
+//    Modo silencioso: sin ventanas; no abre la barra (salvo que ya estuviera
+//    abierta o se pase /launch). Desinstalar en silencio:
+//    "%LOCALAPPDATA%\Programs\F1ZeroDock\F1ZeroDock.exe" --uninstall --quiet
+//  Codigos de salida: 0 = correcto, 1602 = cancelado, 1618 = otra instalacion
+//    en curso, 112 = disco lleno, otro = código de error de Windows.
 // =====================================================================
 #ifndef UNICODE
 #define UNICODE
@@ -23,7 +28,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
-static const wchar_t* kVer = L"1.0.1";
+static const wchar_t* kVer = L"1.0.2";
 static const wchar_t* kAuthor = L"Fernando Eduardo Balmes Moguel";
 static const wchar_t* kEmail = L"fbdxaudio@gmail.com";
 static const wchar_t* kRepo = L"https://github.com/F1Zero/F1ZeroDock";
@@ -38,9 +43,9 @@ static std::wstring KF(REFKNOWNFOLDERID id) {
     if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) r = p;
     CoTaskMemFree(p); return r;
 }
-static void StopDock() {
+static bool StopDock() {
     HWND w = FindWindowW(L"F1ZeroDockWnd", nullptr);
-    if (!w) return;
+    if (!w) return false;
     DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
     PostMessageW(w, WM_APP + 2, 3, 0);   // WM_APPCMD / CMD_EXIT
     if (HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid)) {
@@ -48,6 +53,7 @@ static void StopDock() {
         CloseHandle(h);
     }
     Sleep(300);
+    return true;
 }
 static DWORD WritePayload(const std::wstring& path) {
     HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(1), RT_RCDATA);
@@ -81,12 +87,16 @@ static void Shortcut(const std::wstring& target, const std::wstring& lnk) {
 static void SetStr(HKEY k, const wchar_t* n, const std::wstring& v) { RegSetValueExW(k, n, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * 2)); }
 static void SetDw(HKEY k, const wchar_t* n, DWORD v) { RegSetValueExW(k, n, 0, REG_DWORD, (const BYTE*)&v, sizeof(v)); }
 
-static DWORD Install(bool startup) {
+static DWORD Install(bool startup, bool launch) {
     std::wstring dir = KF(FOLDERID_LocalAppData) + L"\\Programs\\F1ZeroDock";
     std::wstring exe = dir + L"\\F1ZeroDock.exe";
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    StopDock();
-    if (DWORD e = WritePayload(exe)) return e;
+    int dr = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    if (dr != ERROR_SUCCESS && dr != ERROR_ALREADY_EXISTS && dr != ERROR_FILE_EXISTS) return (DWORD)dr;
+    bool wasRunning = StopDock();
+    if (DWORD e = WritePayload(exe)) {
+        if (wasRunning) ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
+        return e;
+    }
     Shortcut(exe, KF(FOLDERID_Programs) + L"\\F1Zero Dock.lnk");
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
@@ -109,19 +119,31 @@ static DWORD Install(bool startup) {
         if (GetFileAttributesExW(exe.c_str(), GetFileExInfoStandard, &fa)) SetDw(k, L"EstimatedSize", fa.nFileSizeLow / 1024 + 1);
         RegCloseKey(k);
     }
-    ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
+    if (launch || wasRunning) ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
     return 0;
+}
+static bool HasArg(int argc, wchar_t** argv, std::initializer_list<const wchar_t*> names) {
+    for (int i = 1; i < argc; i++) {
+        const wchar_t* a = argv[i];
+        while (*a == L'/' || *a == L'-') a++;   // /S, -S, --silent...
+        for (auto n : names) if (!_wcsicmp(a, n)) return true;
+    }
+    return false;
 }
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     gEn = PRIMARYLANGID(GetUserDefaultUILanguage()) != LANG_SPANISH;
-    std::wstring a = cmd ? cmd : L"";
-    for (auto& c : a) c = (wchar_t)towlower(c);
-    bool silent = a.find(L"/silent") != std::wstring::npos || a.find(L"/s") == 0;
-    bool startup = a.find(L"/nostartup") == std::wstring::npos;
-    if (silent) return (int)Install(startup);
+    int argc = 0; wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool silent = HasArg(argc, argv, { L"s", L"silent", L"verysilent", L"quiet", L"q", L"qn", L"passive" });
+    bool startup = !HasArg(argc, argv, { L"nostartup" });
+    bool launch = HasArg(argc, argv, { L"launch" });
+    LocalFree(argv);
+    // Una sola instalacion a la vez (codigo estandar 1618 = ERROR_INSTALL_ALREADY_RUNNING).
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\F1ZeroDock.Setup");
+    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_INSTALL_ALREADY_RUNNING;
+    if (silent) return (int)Install(startup, launch);
 
     HICON ico = nullptr;
     LoadIconWithScaleDown(hi, MAKEINTRESOURCEW(1), 64, 64, &ico);
@@ -144,7 +166,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     tc.dwCommonButtons = TDCBF_CANCEL_BUTTON;
     tc.pszWindowTitle = kTitle;
     tc.hMainIcon = ico;
-    tc.pszMainInstruction = upgrade ? TR(L"Actualizar F1Zero Dock 1.0.1", L"Update F1Zero Dock 1.0.1") : L"F1Zero Dock 1.0.1";
+    tc.pszMainInstruction = upgrade ? TR(L"Actualizar F1Zero Dock 1.0.2", L"Update F1Zero Dock 1.0.2") : L"F1Zero Dock 1.0.2";
     tc.pszContent = content.c_str();
     tc.cButtons = 1; tc.pButtons = btns; tc.nDefaultButton = 1001;
     tc.pszVerificationText = TR(L"Iniciar con Windows", L"Start with Windows");
@@ -155,9 +177,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         return S_OK;
     };
     int btn = 0; BOOL verif = TRUE;
-    if (FAILED(TaskDialogIndirect(&tc, &btn, nullptr, &verif)) || btn != 1001) return 1;
+    if (FAILED(TaskDialogIndirect(&tc, &btn, nullptr, &verif)) || btn != 1001) return ERROR_INSTALL_USEREXIT;   // 1602
 
-    DWORD err = Install(verif != FALSE);
+    DWORD err = Install(verif != FALSE, true);
     TASKDIALOGCONFIG d{ sizeof(d) };
     d.hInstance = hi;
     d.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | (ico && !err ? TDF_USE_HICON_MAIN : 0);

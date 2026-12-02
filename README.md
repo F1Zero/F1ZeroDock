@@ -19,6 +19,19 @@ Alternativa independiente al Dock de la Paleta de comandos de PowerToys — sin 
 
 **Desinstalar:** Configuración → Aplicaciones → *F1Zero Dock* → Desinstalar.
 
+<details>
+<summary><b>Instalación silenciosa (empresas, scripts, Microsoft Store)</b></summary>
+
+| Acción | Comando |
+|---|---|
+| Instalar sin ventanas | `F1ZeroDock-Setup.exe /S` (también `/silent`, `/quiet`, `/verysilent`) |
+| …sin iniciar con Windows | `F1ZeroDock-Setup.exe /S /nostartup` |
+| …y abrir la barra al terminar | `F1ZeroDock-Setup.exe /S /launch` |
+| Desinstalar sin ventanas | `"%LOCALAPPDATA%\Programs\F1ZeroDock\F1ZeroDock.exe" --uninstall --quiet` |
+
+Se instala por usuario (sin administrador) y no requiere reiniciar. Códigos de salida: `0` correcto · `1602` cancelado · `1618` otra instalación en curso · `112` disco lleno · cualquier otro = código de error de Windows.
+</details>
+
 ## ✨ Qué hace
 
 | | |
@@ -85,6 +98,8 @@ An independent alternative to the PowerToys Command Palette Dock — no PowerToy
 3. Done — the bar appears at the top of your screen and starts with Windows.
 
 If SmartScreen says *“Windows protected your PC”*, click **More info → Run anyway** (the app is new and not commercially signed; the source code is right here). A portable `.zip` is also available. Uninstall from **Settings → Apps → F1Zero Dock**.
+
+**Silent install:** `F1ZeroDock-Setup.exe /S` (also `/silent`, `/quiet`; add `/nostartup` or `/launch`). Silent uninstall: `"%LOCALAPPDATA%\Programs\F1ZeroDock\F1ZeroDock.exe" --uninstall --quiet`. Per-user, no admin, no reboot. Exit codes: `0` success, `1602` cancelled, `1618` another install running, `112` disk full, otherwise a Windows error code.
 
 ### Features
 - **Animated logo** that opens the app you pick (right-click to change the app or use your own GIF).
