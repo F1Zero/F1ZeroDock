@@ -1,5 +1,5 @@
 // =====================================================================
-//  F1Zero Dock 1.0.3 — barra/dock ligera para Windows 11
+//  F1Zero Dock 1.0.4 — barra/dock ligera para Windows 11
 //  Win32 + Direct2D + DirectWrite. Sin .NET, sin WebView, sin PowerToys.
 //  Accesos rapidos, monitor CPU/RAM/GPU/Disco/Red, reloj + calendario,
 //  paleta de comandos (Win+Alt+Espacio), AppBar arriba/abajo/izq/der,
@@ -33,6 +33,8 @@
 #include <powrprof.h>
 #include <psapi.h>
 #include <appmodel.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <string>
@@ -68,7 +70,7 @@
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 #define APP_NAME L"F1Zero Dock"
-#define APP_VER  L"1.0.3"
+#define APP_VER  L"1.0.4"
 #define APP_AUTHOR L"Fernando Eduardo Balmes Moguel"
 #define APP_EMAIL  L"fbdxaudio@gmail.com"
 #define APP_REPO   L"https://github.com/F1Zero/F1ZeroDock"
@@ -79,8 +81,8 @@ static const wchar_t* kPalClass  = L"F1ZeroPalWnd";
 static const wchar_t* kAboutClass = L"F1ZeroAboutWnd";
 static const wchar_t* kRunKey    = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
-enum { WM_APPBAR = WM_APP + 1, WM_APPCMD, WM_APPSREADY };
-enum { T_TICK = 1, T_HIDE, T_CARET, T_FLASH, T_ANIM };
+enum { WM_APPBAR = WM_APP + 1, WM_APPCMD, WM_APPSREADY, WM_VIZWAKE };
+enum { T_TICK = 1, T_HIDE, T_CARET, T_FLASH, T_ANIM, T_VIZ };
 enum { CMD_PALETTE = 1, CMD_CALENDAR, CMD_EXIT, CMD_RELOAD, CMD_ABOUT };
 
 // ------------------------------------------------------------------ globals
@@ -114,6 +116,7 @@ struct Config {
     bool showCpu = true, showRam = true, showGpu = true, showDisk = true, showNet = true;
     bool showSeconds = false, showDate = true, netBits = true;
     bool showLogo = true, animate = true;
+    bool showViz = true, vizDust = true;   // visualizador de musica y polvo de estrellas
     std::wstring logoGif, logoApp, logoName;
     std::vector<DockItem> items;
 } cfg;
@@ -204,6 +207,7 @@ static void SaveConfig() {
     IniSetI(S, L"Disk", cfg.showDisk); IniSetI(S, L"Network", cfg.showNet);
     IniSetI(S, L"Seconds", cfg.showSeconds); IniSetI(S, L"Date", cfg.showDate);
     IniSet(S, L"NetUnits", cfg.netBits ? L"bits" : L"bytes");
+    IniSetI(S, L"Visualizer", cfg.showViz); IniSetI(S, L"Stardust", cfg.vizDust);
     S = L"Logo";
     IniSetI(S, L"Show", cfg.showLogo); IniSetI(S, L"Animate", cfg.animate);
     IniSet(S, L"Gif", cfg.logoGif); IniSet(S, L"App", cfg.logoApp); IniSet(S, L"Name", cfg.logoName);
@@ -242,6 +246,7 @@ static void LoadConfig() {
     cfg.showDisk = IniInt(S, L"Disk", 1) != 0; cfg.showNet = IniInt(S, L"Network", 1) != 0;
     cfg.showSeconds = IniInt(S, L"Seconds", 0) != 0; cfg.showDate = IniInt(S, L"Date", 1) != 0;
     cfg.netBits = _wcsicmp(IniGet(S, L"NetUnits", L"bits").c_str(), L"bytes") != 0;
+    cfg.showViz = IniInt(S, L"Visualizer", 1) != 0; cfg.vizDust = IniInt(S, L"Stardust", 1) != 0;
     S = L"Logo";
     cfg.showLogo = IniInt(S, L"Show", 1) != 0; cfg.animate = IniInt(S, L"Animate", 1) != 0;
     cfg.logoGif = IniGet(S, L"Gif", L""); cfg.logoApp = IniGet(S, L"App", L""); cfg.logoName = IniGet(S, L"Name", L"");
@@ -503,14 +508,169 @@ static bool GifLoad(const std::wstring& path, int hpx) {
     return !GA.frames.empty();
 }
 
+// ------------------------------------------------------------------ visualizador de musica (WASAPI loopback)
+// Un hilo captura lo que suena en la salida predeterminada, calcula 12 bandas por canal (FFT 2048)
+// y deja los niveles 0..1 en gVzLv. Cuando empieza a sonar algo avisa al dock con WM_VIZWAKE.
+constexpr int VZ_B = 12, VZ_N = 2048;
+static std::mutex gVzMx;
+static float gVzLv[2][VZ_B];
+static std::atomic<bool> gVzRun{ false }, gVzSound{ false };
+static std::thread gVzThr;
+static HWND gVzHwnd = nullptr;
+
+static void VzAnalyze(const float* ring, int wpos, float sr, float* out) {
+    static float win[VZ_N], twr[VZ_N / 2], twi[VZ_N / 2];
+    static bool init = false;
+    const double PI2 = 6.283185307179586;
+    if (!init) {
+        for (int i = 0; i < VZ_N; i++) win[i] = (float)(0.5 - 0.5 * cos(PI2 * i / (VZ_N - 1)));
+        for (int k = 0; k < VZ_N / 2; k++) { twr[k] = (float)cos(PI2 * k / VZ_N); twi[k] = (float)-sin(PI2 * k / VZ_N); }
+        init = true;
+    }
+    float re[VZ_N], im[VZ_N];
+    for (int i = 0; i < VZ_N; i++) { re[i] = ring[(wpos + i) & (VZ_N - 1)] * win[i]; im[i] = 0; }
+    for (int i = 1, j = 0; i < VZ_N; i++) {   // FFT radix-2 iterativa
+        int bit = VZ_N >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { std::swap(re[i], re[j]); std::swap(im[i], im[j]); }
+    }
+    for (int len = 2; len <= VZ_N; len <<= 1) {
+        int half = len / 2, step = VZ_N / len;
+        for (int i = 0; i < VZ_N; i += len)
+            for (int k = 0; k < half; k++) {
+                float wr = twr[k * step], wi = twi[k * step];
+                float xr = re[i + k + half], xi = im[i + k + half];
+                float vr = xr * wr - xi * wi, vi = xr * wi + xi * wr;
+                re[i + k + half] = re[i + k] - vr; im[i + k + half] = im[i + k] - vi;
+                re[i + k] += vr; im[i + k] += vi;
+            }
+    }
+    float binHz = sr / VZ_N;
+    for (int b = 0; b < VZ_B; b++) {   // bandas logaritmicas de 40 Hz a 16 kHz
+        double lo = 40 * pow(400.0, b / (double)VZ_B), hi = 40 * pow(400.0, (b + 1) / (double)VZ_B);
+        int k0 = std::max(1, (int)floor(lo / binHz)), k1 = std::min(VZ_N / 2 - 1, std::max(k0, (int)ceil(hi / binHz) - 1));
+        double sum = 0;
+        for (int k = k0; k <= k1; k++) sum += (double)re[k] * re[k] + (double)im[k] * im[k];
+        double amp = sqrt(sum / 1.5) * 4.0 / VZ_N;                          // amplitud equivalente (ventana Hann)
+        double db = 20 * log10(amp + 1e-9) + 1.5 * log2(sqrt(lo * hi) / 1000);  // leve realce de agudos
+        out[b] = (float)std::min(1.0, std::max(0.0, (db + 58) / 50));   // -58 dB .. -8 dB
+    }
+}
+static float VzSample(const BYTE* p, int bits, bool flt) {
+    if (flt) return bits == 64 ? (float)*(const double*)p : *(const float*)p;
+    switch (bits) {
+    case 8: return (p[0] - 128) / 128.f;
+    case 16: return *(const int16_t*)p / 32768.f;
+    case 24: { int v = p[0] | (p[1] << 8) | (p[2] << 16); if (v & 0x800000) v -= 0x1000000; return v / 8388608.f; }
+    case 32: return *(const int32_t*)p / 2147483648.f;
+    }
+    return 0;
+}
+static void VzNap(int ms) { for (int t = 0; t < ms && gVzRun; t += 50) Sleep(50); }
+static void VzPublish(const float lv[2][VZ_B]) { std::lock_guard<std::mutex> lk(gVzMx); memcpy(gVzLv, lv, sizeof(gVzLv)); }
+static std::wstring VzDefaultId(IMMDeviceEnumerator* en) {
+    std::wstring s; IMMDevice* d = nullptr;
+    if (en && SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &d))) {
+        LPWSTR id = nullptr;
+        if (SUCCEEDED(d->GetId(&id)) && id) { s = id; CoTaskMemFree(id); }
+        d->Release();
+    }
+    return s;
+}
+static void VzThreadProc() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    static float ring[2][VZ_N];
+    const float zero[2][VZ_B] = {};
+    IMMDeviceEnumerator* en = nullptr;
+    CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+    while (gVzRun) {
+        IMMDevice* dev = nullptr; IAudioClient* ac = nullptr; IAudioCaptureClient* cc = nullptr; WAVEFORMATEX* wf = nullptr;
+        std::wstring curId = VzDefaultId(en);
+        bool ok = en && SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev))
+               && SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac))
+               && SUCCEEDED(ac->GetMixFormat(&wf))
+               && SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, wf, nullptr))
+               && SUCCEEDED(ac->GetService(IID_PPV_ARGS(&cc)))
+               && SUCCEEDED(ac->Start());
+        if (ok) {
+            int ch = wf->nChannels, bits = wf->wBitsPerSample, bpf = wf->nBlockAlign;
+            float sr = (float)wf->nSamplesPerSec;
+            bool flt = wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+                       (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && ((WAVEFORMATEXTENSIBLE*)wf)->SubFormat.Data1 == 3);
+            memset(ring, 0, sizeof(ring));
+            int wpos = 0;
+            ULONGLONG lastData = 0, lastSound = 0, lastCheck = GetTickCount64();
+            bool published0 = true;
+            while (gVzRun) {
+                UINT32 pk = 0; size_t got = 0; HRESULT hr;
+                while (SUCCEEDED(hr = cc->GetNextPacketSize(&pk)) && pk) {
+                    BYTE* data = nullptr; UINT32 fr = 0; DWORD fl = 0;
+                    if (FAILED(hr = cc->GetBuffer(&data, &fr, &fl, nullptr, nullptr))) break;
+                    bool sil = (fl & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                    for (UINT32 f = 0; f < fr; f++) {
+                        float l = 0, r = 0;
+                        if (!sil) { const BYTE* p = data + (size_t)f * bpf; l = VzSample(p, bits, flt); r = ch > 1 ? VzSample(p + bits / 8, bits, flt) : l; }
+                        ring[0][wpos] = l; ring[1][wpos] = r; wpos = (wpos + 1) & (VZ_N - 1);
+                    }
+                    got += fr;
+                    cc->ReleaseBuffer(fr);
+                }
+                if (FAILED(hr)) break;   // dispositivo invalidado: volver a abrir
+                ULONGLONG now = GetTickCount64();
+                if (got) {
+                    float lv[2][VZ_B];
+                    VzAnalyze(ring[0], wpos, sr, lv[0]); VzAnalyze(ring[1], wpos, sr, lv[1]);
+                    VzPublish(lv); published0 = false; lastData = now;
+                    bool any = false;
+                    for (int c = 0; c < 2 && !any; c++) for (int b = 0; b < VZ_B; b++) if (lv[c][b] > 0.04f) { any = true; break; }
+                    if (any) {
+                        lastSound = now;
+                        if (!gVzSound.exchange(true) && gVzHwnd) PostMessageW(gVzHwnd, WM_VIZWAKE, 0, 0);
+                    }
+                } else if (!published0 && now - lastData > 150) {   // sin paquetes: nada esta sonando
+                    memset(ring, 0, sizeof(ring)); VzPublish(zero); published0 = true;
+                }
+                if (gVzSound && now - lastSound > 1500) gVzSound = false;
+                if (now - lastCheck > 2000) { lastCheck = now; if (VzDefaultId(en) != curId) break; }   // cambio de salida
+                Sleep(gVzSound ? 12 : 60);
+            }
+            ac->Stop();
+        }
+        if (cc) cc->Release();
+        if (ac) ac->Release();
+        if (dev) dev->Release();
+        if (wf) CoTaskMemFree(wf);
+        VzPublish(zero); gVzSound = false;
+        VzNap(ok ? 300 : 3000);
+    }
+    if (en) en->Release();
+    CoUninitialize();
+}
+
 // ------------------------------------------------------------------ surface (one D2D target per window)
 struct Surface {
     HWND hwnd = nullptr;
     ID2D1HwndRenderTarget* rt = nullptr;
     ID2D1SolidColorBrush* br = nullptr;
     std::map<std::wstring, ID2D1Bitmap*> bmps;
+    ID2D1LinearGradientBrush* grad = nullptr;   // degradado del visualizador
+    D2D1_COLOR_F gradKey[3]{};
     UINT dpi = 96;
     bool clipped = false;
+    ID2D1LinearGradientBrush* Grad(D2D1_COLOR_F a, D2D1_COLOR_F b, D2D1_COLOR_F c) {
+        D2D1_COLOR_F k[3] = { a, b, c };
+        if (grad && !memcmp(k, gradKey, sizeof(k))) return grad;
+        if (grad) { grad->Release(); grad = nullptr; }
+        D2D1_GRADIENT_STOP st[4] = { { 0.f, a }, { 0.55f, a }, { 0.75f, b }, { 0.95f, c } };
+        ID2D1GradientStopCollection* col = nullptr;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(st, 4, &col))) {
+            rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1)), col, &grad);
+            col->Release();
+        }
+        memcpy(gradKey, k, sizeof(k));
+        return grad;
+    }
     bool Begin(const D2D1_RECT_F* clip = nullptr) {
         if (!rt) {
             RECT rc; GetClientRect(hwnd, &rc);
@@ -540,6 +700,7 @@ struct Surface {
     void Discard() {
         for (auto& kv : bmps) if (kv.second) kv.second->Release();
         bmps.clear();
+        if (grad) grad->Release(); grad = nullptr;
         if (br) br->Release(); br = nullptr;
         if (rt) rt->Release(); rt = nullptr;
     }
@@ -820,7 +981,10 @@ static void SetStartup(bool on) {
 }
 
 // ====================================================================== DOCK
-enum { SK_SEARCH, SK_SEP, SK_ITEM, SK_FLEX, SK_CPU, SK_RAM, SK_GPU, SK_DISK, SK_NET, SK_CLOCK, SK_LOGO, SK_ABOUT };
+enum { SK_SEARCH, SK_SEP, SK_ITEM, SK_FLEX, SK_CPU, SK_RAM, SK_GPU, SK_DISK, SK_NET, SK_CLOCK, SK_LOGO, SK_ABOUT, SK_VIZ };
+// medidas del visualizador (DIP). Dos grupos de barras verticales lado a lado (canal L | canal R),
+// graves a la izquierda de cada grupo. En la barra vertical caben 6 bandas por canal (se combinan de 2 en 2).
+constexpr float VZ_PAD = 7.f, VZ_BARS_V = 46.f, VZ_HEAD_V = 34.f;
 struct Seg { int kind, idx; D2D1_RECT_F rc; };
 struct DockState {
     HWND hwnd = nullptr, tip = nullptr;
@@ -836,6 +1000,11 @@ struct DockState {
     UINT taskbarCreated = 0;
     int hotkey = 0;   // 0 ninguno, 1 Win+Alt+Espacio, 2 Ctrl+Alt+Espacio
 } D;
+static int VzBands() { return D.vert ? VZ_B / 2 : VZ_B; }
+static float VzBW() { return D.vert ? 2.f : 3.f; }
+static float VzPitch() { return D.vert ? 3.f : 5.f; }
+static float VzGap() { return D.vert ? 5.f : 10.f; }
+static float VzGroupW() { return VzBands() * VzPitch() - (VzPitch() - VzBW()); }
 
 static std::wstring HotkeyLabel() {
     if (D.hotkey == 1) return TR(L"Win+Alt+Espacio", L"Win+Alt+Space");
@@ -892,6 +1061,8 @@ static float SegLen(int kind, float T) {
         if (cfg.showDate && TwoLines()) tw = std::max(tw, Measure(ClockDate(), TF(FSmall())));
         return 10 + tw + 10;
     }
+    case SK_VIZ:
+        return D.vert ? 5 + VZ_BARS_V + VZ_HEAD_V : 2 * VZ_PAD + 2 * VzGroupW() + VzGap();
     }
     return 0;
 }
@@ -922,6 +1093,7 @@ static void DockLayout() {
     left.push_back({ SK_SEARCH, 0, SegLen(SK_SEARCH, T) });
     if (!cfg.items.empty()) left.push_back({ SK_SEP, 0, 9 });
     float itemLen = SegLen(SK_ITEM, T);
+    if (cfg.showViz) right.push_back({ SK_VIZ, 0, SegLen(SK_VIZ, T) });
     if (cfg.showCpu) right.push_back({ SK_CPU, 0, SegLen(SK_CPU, T) });
     if (cfg.showRam) right.push_back({ SK_RAM, 0, SegLen(SK_RAM, T) });
     if (cfg.showGpu && ST.gpu >= 0) right.push_back({ SK_GPU, 0, SegLen(SK_GPU, T) });
@@ -1026,6 +1198,182 @@ static void DrawClock(Surface& s, const Seg& g) {
     }
 }
 
+// --- visualizador: geometria, animacion (barras + polvo de estrellas) y dibujo
+struct VzDust { float x, y, vx, vy, age, life, size, ph, tw; D2D1_COLOR_F c; };
+struct VzUi {
+    float disp[2][VZ_B] = {}, cap[2][VZ_B] = {}, hold[2][VZ_B] = {};
+    std::vector<VzDust> dust;
+    LARGE_INTEGER last{};
+    bool timer = false;
+    unsigned rng = 0x2545F491u;
+} VU;
+static float VzRand() { VU.rng = VU.rng * 1664525u + 1013904223u; return (VU.rng >> 8) / 16777216.f; }
+static D2D1_COLOR_F Mix(D2D1_COLOR_F a, D2D1_COLOR_F b, float t) {
+    return D2D1::ColorF(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t);
+}
+static D2D1_COLOR_F VzColor(float v) {   // mismo degradado que las barras: colores de los medidores
+    if (v < 0.55f) return TH.accent;
+    if (v < 0.75f) return Mix(TH.accent, TH.warn, (v - 0.55f) / 0.2f);
+    return Mix(TH.warn, TH.crit, std::min(1.f, (v - 0.75f) / 0.2f));
+}
+static float VzMaxLen(const D2D1_RECT_F& r) {
+    if (D.vert) return VZ_BARS_V;
+    float T = r.bottom - r.top;
+    return T - 5 - std::max(9.f, T * 0.3f);
+}
+static float VzLen(float v, float maxLen) { return 1.5f + v * (maxLen - 1.5f); }
+// barra i (0 = graves) del canal c (0 = L a la izquierda, 1 = R a la derecha): crece hacia arriba desde la base
+static D2D1_RECT_F VzBar(const D2D1_RECT_F& r, int c, int i, float len) {
+    float gw = VzGroupW(), x0 = roundf((r.left + r.right) / 2 - (2 * gw + VzGap()) / 2);
+    float x = x0 + c * (gw + VzGap()) + i * VzPitch(), base = r.bottom - 5;
+    return D2D1::RectF(x, base - len, x + VzBW(), base);
+}
+// nivel mostrado de la barra i: en la barra vertical cada barra junta 2 bandas
+static float VzVal(const float (&a)[2][VZ_B], int c, int i) {
+    return D.vert ? std::max(a[c][2 * i], a[c][2 * i + 1]) : a[c][i];
+}
+static const Seg* VzSeg() { for (auto& g : D.segs) if (g.kind == SK_VIZ) return &g; return nullptr; }
+static void VzInvalidate() {
+    const Seg* g = VzSeg();
+    if (!g || !IsWindowVisible(D.hwnd)) return;
+    float sc = ScaleOf(D.hwnd);
+    RECT r{ (LONG)floorf(g->rc.left * sc), (LONG)floorf(g->rc.top * sc), (LONG)ceilf(g->rc.right * sc), (LONG)ceilf(g->rc.bottom * sc) };
+    InvalidateRect(D.hwnd, &r, FALSE);
+}
+static void VzWake() {
+    if (VU.timer || !cfg.showViz || !D.hwnd) return;
+    VU.timer = true; VU.last.QuadPart = 0;
+    SetTimer(D.hwnd, T_VIZ, 30, nullptr);   // ~32 fps: fluido y barato
+}
+static void VzReset() {
+    if (VU.timer && D.hwnd) KillTimer(D.hwnd, T_VIZ);
+    VU.timer = false; VU.dust.clear();
+    memset(VU.disp, 0, sizeof(VU.disp)); memset(VU.cap, 0, sizeof(VU.cap)); memset(VU.hold, 0, sizeof(VU.hold));
+}
+static void VzEnsure() {   // arranca o detiene el hilo de captura segun la configuracion
+    bool want = cfg.showViz && D.hwnd;
+    if (want && !gVzThr.joinable()) { gVzHwnd = D.hwnd; gVzRun = true; gVzThr = std::thread(VzThreadProc); }
+    else if (!want && gVzThr.joinable()) { gVzRun = false; gVzThr.join(); gVzSound = false; }
+    if (!want) VzReset();
+}
+static void VzStop() { if (gVzThr.joinable()) { gVzRun = false; gVzThr.join(); } }
+static void VzTick() {
+    LARGE_INTEGER now, fq; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
+    float dt = VU.last.QuadPart ? (float)((now.QuadPart - VU.last.QuadPart) / (double)fq.QuadPart) : 0.016f;
+    VU.last = now; dt = std::min(0.1f, std::max(0.001f, dt));
+    float tgt[2][VZ_B];
+    { std::lock_guard<std::mutex> lk(gVzMx); memcpy(tgt, gVzLv, sizeof(tgt)); }
+    const Seg* seg = VzSeg();
+    float maxLen = seg ? VzMaxLen(seg->rc) : 0;
+    bool alive = false;
+    float prevDisp[2][VZ_B];
+    memcpy(prevDisp, VU.disp, sizeof(prevDisp));
+    for (int c = 0; c < 2; c++) for (int b = 0; b < VZ_B; b++) {
+        float& d = VU.disp[c][b];
+        float t = tgt[c][b];
+        d = t > d ? d + (t - d) * std::min(1.f, dt * 30) : std::max(t, d - dt * 1.5f);   // sube rapido, cae suave
+        float& cp = VU.cap[c][b]; float& hd = VU.hold[c][b];
+        if (d >= cp) { cp = d; hd = 0.4f; } else if ((hd -= dt) < 0) cp = std::max(d, cp - dt * 0.6f);
+        if (d > 0.004f || cp > 0.004f) alive = true;
+    }
+    int nb = VzBands();
+    for (int c = 0; c < 2 && seg && cfg.vizDust; c++) for (int i = 0; i < nb; i++) {
+        float d = VzVal(VU.disp, c, i), prev = VzVal(prevDisp, c, i);
+        if (d < 0.06f || VU.dust.size() >= 180) continue;
+        float want = dt * (D.vert ? 45 : 30) * d * d + (d - prev > 0.1f ? 2.f : 0.f);   // mas fuerte = mas polvo, y rafaga en cada golpe
+        int n = (int)want + (VzRand() < want - (int)want ? 1 : 0);
+        D2D1_RECT_F br = VzBar(seg->rc, c, i, VzLen(d, maxLen));
+        for (int k = 0; k < n; k++) {   // nace en la punta de la barra y sube
+            VzDust p{};
+            p.x = br.left + VzRand() * VzBW(); p.y = br.top - 0.5f; p.vx = (VzRand() - 0.5f) * (D.vert ? 7 : 10);
+            p.vy = -(16 + VzRand() * 30) * (0.65f + 0.6f * d);
+            p.life = 0.6f + VzRand() * 1.0f; p.size = 0.45f + VzRand() * 0.8f;
+            p.ph = VzRand() * 6.2832f; p.tw = 7 + VzRand() * 14;
+            p.c = VzColor(d);
+            VU.dust.push_back(p);
+        }
+    }
+    float top = seg ? seg->rc.top - 2 : 1e9f;
+    for (auto& p : VU.dust) {
+        p.age += dt;
+        p.x += (p.vx + sinf(p.age * 3.2f + p.ph) * 7) * dt;
+        p.y += p.vy * dt;
+        p.vy *= 1 - 0.4f * dt;   // frena un poco: flota como polvo
+        p.vx *= 1 - 1.2f * dt;
+    }
+    VU.dust.erase(std::remove_if(VU.dust.begin(), VU.dust.end(), [&](const VzDust& p) { return p.age >= p.life || p.y < top; }), VU.dust.end());
+    if (!VU.dust.empty()) alive = true;
+    VzInvalidate();
+    if (!alive && !gVzSound) { KillTimer(D.hwnd, T_VIZ); VU.timer = false; }
+}
+static void DrawViz(Surface& s, const Seg& g) {
+    D2D1_RECT_F r = g.rc;
+    s.rt->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);   // el polvo no se sale del segmento
+    float maxLen = VzMaxLen(r);
+    ID2D1LinearGradientBrush* gb = s.Grad(TH.accent, TH.warn, TH.crit);
+    if (gb) {   // eje del degradado: de la base a la altura maxima (bajo = acento, alto = amarillo/rojo)
+        D2D1_RECT_F full = VzBar(r, 0, 0, maxLen);
+        gb->SetStartPoint(D2D1::Point2F(0, full.bottom));
+        gb->SetEndPoint(D2D1::Point2F(0, full.top));
+    }
+    int nb = VzBands();
+    for (int c = 0; c < 2; c++) for (int i = 0; i < nb; i++) {
+        float d = VzVal(VU.disp, c, i);
+        if (d > 0.01f) {
+            D2D1_RECT_F br = VzBar(r, c, i, VzLen(d, maxLen));
+            if (gb) s.rt->FillRectangle(br, gb); else s.Fill(br, VzColor(d));
+        } else s.Fill(VzBar(r, c, i, 1.5f), TH.ringBg);   // en reposo
+        float cp = VzVal(VU.cap, c, i);
+        if (cp > 0.05f) {   // marca de pico
+            D2D1_RECT_F pr = VzBar(r, c, i, VzLen(cp, maxLen) + 2.2f);
+            pr.bottom = pr.top + 1.2f;
+            s.Fill(pr, WithA(VzColor(cp), 0.9f));
+        }
+    }
+    // polvo de estrellas: halo + nucleo brillante que titila. Cada particula es un "sprite" de brillo
+    // (mascara gaussiana pre-renderizada) tenido con su color: mucho mas barato que trazar elipses.
+    ID2D1Bitmap* dot = nullptr;
+    auto it = s.bmps.find(L"#vzdot");
+    if (it != s.bmps.end()) dot = it->second;
+    else {
+        const int N = 32;
+        std::vector<uint32_t> px(N * N);
+        for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+            float dx = (x + 0.5f - N / 2.f) / (N / 2.f), dy = (y + 0.5f - N / 2.f) / (N / 2.f), r2 = dx * dx + dy * dy;
+            uint32_t a = r2 >= 1 ? 0 : (uint32_t)(255 * expf(-r2 * 5.f) * (1 - r2));
+            px[y * N + x] = (a << 24) | (a << 16) | (a << 8) | a;   // blanco premultiplicado
+        }
+        s.rt->CreateBitmap(D2D1::SizeU(N, N), px.data(), N * 4,
+            D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &dot);
+        s.bmps[L"#vzdot"] = dot;
+    }
+    if (dot && !VU.dust.empty()) {
+        const D2D1_COLOR_F white = D2D1::ColorF(1, 1, 1, 1);
+        s.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);   // requisito de FillOpacityMask
+        for (auto& p : VU.dust) {
+            float f = 1 - p.age / p.life;
+            float a = std::min(1.f, p.age / 0.08f) * f * (0.55f + 0.45f * sinf(p.age * p.tw + p.ph));
+            if (a <= 0.02f) continue;
+            float h = p.size * 3.6f;
+            D2D1_RECT_F rr = D2D1::RectF(p.x - h, p.y - h, p.x + h, p.y + h);
+            s.br->SetColor(WithA(p.c, 0.45f * a));
+            s.rt->FillOpacityMask(dot, s.br, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &rr, nullptr);
+            h = p.size * 1.5f;
+            rr = D2D1::RectF(p.x - h, p.y - h, p.x + h, p.y + h);
+            s.br->SetColor(WithA(TH.dark ? Mix(p.c, white, 0.7f) : p.c, a));
+            s.rt->FillOpacityMask(dot, s.br, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &rr, nullptr);
+            if (p.size > 1.1f && a > 0.75f) {   // destello en cruz en las mas grandes
+                float l = p.size * 3.2f;
+                D2D1_COLOR_F k = WithA(TH.dark ? white : p.c, a * 0.45f);
+                s.Fill(D2D1::RectF(p.x - l, p.y - 0.25f, p.x + l, p.y + 0.25f), k);
+                s.Fill(D2D1::RectF(p.x - 0.25f, p.y - l, p.x + 0.25f, p.y + l), k);
+            }
+        }
+        s.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+    s.rt->PopAxisAlignedClip();
+}
+
 static void DockPaint(const RECT* upd = nullptr) {
     Surface& s = D.s;
     float sc = ScaleOf(D.hwnd);
@@ -1091,6 +1439,7 @@ static void DockPaint(const RECT* upd = nullptr) {
         case SK_CPU: case SK_RAM: case SK_GPU: case SK_DISK: DrawMonitor(s, g); break;
         case SK_NET: DrawNet(s, g); break;
         case SK_CLOCK: DrawClock(s, g); break;
+        case SK_VIZ: DrawViz(s, g); break;
         case SK_ABOUT: {   // barrita "Acerca de"
             float cx = (g.rc.left + g.rc.right) / 2, cy = (g.rc.top + g.rc.bottom) / 2, l = T * 0.42f;
             D2D1_RECT_F pr = D.vert ? D2D1::RectF(cx - l / 2, cy - 2, cx + l / 2, cy + 2) : D2D1::RectF(cx - 2, cy - l / 2, cx + 2, cy + l / 2);
@@ -1123,6 +1472,8 @@ static std::wstring TipText(int i) {
     case SK_NET: return TR(L"Subida: ", L"Upload: ") + NetStr(ST.up, false) + TR(L"\nBajada: ", L"\nDownload: ") + NetStr(ST.down, false) + TR(L"\nClic: estado de la red", L"\nClick: network status");
     case SK_CLOCK: { SYSTEMTIME st; GetLocalTime(&st); return Cap(DateStr(st, DATE_LONGDATE, nullptr)) + TR(L"\nClic: calendario", L"\nClick: calendar"); }
     case SK_ABOUT: return TR(L"Acerca de F1Zero Dock", L"About F1Zero Dock");
+    case SK_VIZ: return TR(L"Visualizador de música (estéreo)\nIzquierda: canal L  ·  Derecha: canal R  ·  graves → agudos\nClic: mezclador de volumen",
+                           L"Music visualizer (stereo)\nLeft: L channel  ·  Right: R channel  ·  bass → treble\nClick: volume mixer");
     }
     return L"";
 }
@@ -1348,6 +1699,7 @@ enum {
     ID_LANG_0, ID_LANG_1, ID_LANG_2,
     ID_LG_OPEN, ID_LG_PICK, ID_LG_FILE, ID_LG_GIF, ID_LG_ANIM, ID_LG_HIDE, ID_SH_LOGO,
     ID_IT_OPEN, ID_IT_ADMIN, ID_IT_LOC, ID_IT_LEFT, ID_IT_RIGHT, ID_IT_REMOVE, ID_IT_RENAME,
+    ID_SH_VIZ, ID_SH_DUST, ID_VZ_MIXER,
     ID_MON_BASE = 1000
 };
 static void ApplyAll();
@@ -1379,6 +1731,12 @@ static void DockMenu(int segIdx, POINT pt) {
         AppendMenuW(m, MF_STRING, ID_LG_GIF, TR(L"Cambiar GIF del logo\u2026", L"Change the logo GIF\u2026"));
         AppendCheck(m, ID_LG_ANIM, TR(L"Animar GIF", L"Animate GIF"), cfg.animate);
         AppendMenuW(m, MF_STRING, ID_LG_HIDE, TR(L"Ocultar logo", L"Hide logo"));
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    if (segIdx >= 0 && D.segs[segIdx].kind == SK_VIZ) {
+        AppendMenuW(m, MF_STRING, ID_VZ_MIXER, TR(L"Abrir mezclador de volumen", L"Open volume mixer"));
+        AppendCheck(m, ID_SH_DUST, TR(L"Polvo de estrellas", L"Stardust"), cfg.vizDust);
+        AppendMenuW(m, MF_STRING, ID_SH_VIZ, TR(L"Ocultar visualizador", L"Hide visualizer"));
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(m, MF_STRING, ID_ADD_APP, TR(L"Agregar programa o archivo\u2026", L"Add program or file\u2026"));
@@ -1421,6 +1779,8 @@ static void DockMenu(int segIdx, POINT pt) {
 
     HMENU sh = CreatePopupMenu();
     AppendCheck(sh, ID_SH_LOGO, TR(L"Logo animado", L"Animated logo"), cfg.showLogo);
+    AppendCheck(sh, ID_SH_VIZ, TR(L"Visualizador de música", L"Music visualizer"), cfg.showViz);
+    AppendMenuW(sh, MF_STRING | (cfg.showViz && cfg.vizDust ? MF_CHECKED : 0) | (cfg.showViz ? 0 : MF_GRAYED), ID_SH_DUST, TR(L"Polvo de estrellas", L"Stardust"));
     AppendCheck(sh, ID_SH_CPU, L"CPU", cfg.showCpu);
     AppendCheck(sh, ID_SH_RAM, TR(L"Memoria RAM", L"RAM memory"), cfg.showRam);
     AppendCheck(sh, ID_SH_GPU, L"GPU", cfg.showGpu);
@@ -1493,6 +1853,9 @@ static void DockMenu(int segIdx, POINT pt) {
     case ID_SH_SEC: cfg.showSeconds = !cfg.showSeconds; break;
     case ID_SH_DATE: cfg.showDate = !cfg.showDate; break;
     case ID_NET_BITS: cfg.netBits = !cfg.netBits; break;
+    case ID_SH_VIZ: cfg.showViz = !cfg.showViz; break;
+    case ID_SH_DUST: cfg.vizDust = !cfg.vizDust; break;
+    case ID_VZ_MIXER: Launch(L"ms-settings:apps-volume"); relayout = false; break;
     case ID_AUTOHIDE: cfg.autoHide = !cfg.autoHide; D.autoHidden = false; D.leaveTicks = 0; break;
     case ID_STARTUP: SetStartup(!StartupEnabled()); relayout = false; break;
     case ID_PALETTE: PaletteToggle(); relayout = false; break;
@@ -2292,6 +2655,7 @@ static void ApplyAll() {
     if (cfg.autoHide) SetTimer(D.hwnd, T_HIDE, 120, nullptr);
     UpdateStats();
     DockPlace();
+    VzEnsure();
 }
 static void DockActivate(int i) {
     if (i < 0 || i >= (int)D.segs.size()) return;
@@ -2303,6 +2667,7 @@ static void DockActivate(int i) {
     case SK_CPU: case SK_RAM: case SK_GPU: Launch(L"taskmgr.exe"); break;
     case SK_DISK: Launch(ST.drive); break;
     case SK_NET: Launch(L"ms-settings:network-status"); break;
+    case SK_VIZ: Launch(L"ms-settings:apps-volume"); break;
     case SK_CLOCK: CalendarToggle(); break;
     case SK_ABOUT: AboutToggle(); break;
     }
@@ -2332,6 +2697,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (IsWindowVisible(h)) InvalidateRect(h, nullptr, FALSE);
             if (C.hwnd && IsWindowVisible(C.hwnd)) InvalidateRect(C.hwnd, nullptr, FALSE);
         } else if (wp == T_HIDE) AutoHideTick();
+        else if (wp == T_VIZ) VzTick();
         else if (wp == T_ANIM) {
             if (!cfg.animate || GA.frames.size() < 2) { KillTimer(h, T_ANIM); return 0; }
             gLogoFrame = (gLogoFrame + 1) % (int)GA.frames.size();
@@ -2346,6 +2712,7 @@ static LRESULT CALLBACK DockProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_HOTKEY: PaletteToggle(); return 0;
+    case WM_VIZWAKE: VzWake(); return 0;
     case WM_APPCMD:
         if (wp == CMD_PALETTE) PaletteToggle();
         else if (wp == CMD_CALENDAR) CalendarToggle();
@@ -2565,6 +2932,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); }
+    VzStop();
     GpuClose();
     if (mtx) { ReleaseMutex(mtx); CloseHandle(mtx); }
     CoUninitialize();

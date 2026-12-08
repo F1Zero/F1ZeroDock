@@ -39,6 +39,7 @@ Se instala por usuario (sin administrador) y no requiere reiniciar. Códigos de 
 | 🏁 **Logo animado** | Un GIF en la esquina que abre la app que tú elijas. Clic derecho para cambiar la app o poner tu propio GIF. |
 | 📌 **Accesos rápidos** | Apps, carpetas y archivos a un clic. **Arrastra** cualquier cosa al dock para anclarla; clic derecho para moverla o quitarla. |
 | 📊 **Monitor del equipo** | CPU, RAM, GPU, espacio en disco y red (subida/bajada). Los anillos cambian a amarillo (70 %) y rojo (90 %). |
+| 🎵 **Visualizador de música** | Barras estéreo (canal izquierdo y derecho lado a lado) de lo que suena en tu PC, con los colores de los medidores y **polvo de estrellas** que sube desde las barras. Clic: mezclador de volumen. Se apaga solo cuando no suena nada. |
 | 🕒 **Reloj y calendario** | Hora con fecha; clic para ver el calendario del mes. |
 | 🔎 **Paleta de comandos** | **Win + Alt + Espacio**: busca y abre apps (incluidas las de la Tienda), carpetas, rutas, sitios web, comandos (`>` para ejecutar) y acciones como bloquear o apagar. |
 | 🎨 **A tu gusto** | Arriba, abajo, izquierda o derecha · en cualquier monitor · fondo Acrílico, Mica, Desenfoque o Sólido · tema claro/oscuro · 4 tamaños · ocultamiento automático. |
@@ -67,7 +68,7 @@ Núcleo nativo en C++ (Win32 + Direct2D/DirectWrite). Usa alrededor de **25–30
 - Configuración avanzada: `%APPDATA%\F1ZeroDock\config.ini`.
 
 ## 🔒 Privacidad
-F1Zero Dock no recopila, almacena ni envía datos a ningún servidor y funciona sin internet. Tu configuración vive solo en tu computadora.
+F1Zero Dock no recopila, almacena ni envía datos a ningún servidor y funciona sin internet. Tu configuración vive solo en tu computadora. El visualizador analiza el audio en memoria, al instante, y no graba ni guarda nada.
 
 ## 🛠️ Compilar desde el código
 Requiere **Visual Studio 2022** o **Build Tools 2022** con C++.
@@ -108,6 +109,7 @@ If SmartScreen says *“Windows protected your PC”*, click **More info → Run
 - **Animated logo** that opens the app you pick (right-click to change the app or use your own GIF).
 - **Pinned apps, folders and files** — drag anything onto the dock to pin it.
 - **CPU, RAM, GPU, disk and network** monitor; **clock** with a monthly **calendar**.
+- **Stereo music visualizer** for whatever plays on your PC (left and right channels side by side), in the meters' colours, with **stardust** rising from the bars. Audio is analysed in memory only — nothing is recorded.
 - **Command palette** (**Win + Alt + Space**): apps (including Store apps), folders, paths, websites, commands (`>` to run) and system actions.
 - Top / bottom / left / right, any monitor, Acrylic / Mica / Blur / Solid, light/dark, auto-hide, **English / Spanish**.
 - Native C++ (Win32 + Direct2D), ~25–30 MB of RAM, almost zero CPU. No telemetry, works offline.
